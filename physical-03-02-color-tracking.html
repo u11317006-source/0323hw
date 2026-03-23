@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>03-02 顏色控制音樂</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet" />
+    <style>body { font-family: Inter, sans-serif; }</style>
+  </head>
+  <body class="min-h-screen bg-slate-950 p-6 text-slate-100">
+    <a class="text-cyan-400 hover:text-lime-400" href="index.html">← 返回課程表</a>
+    <div class="mx-auto mt-6 max-w-3xl">
+      <h1 class="mb-4 text-xl font-semibold">練習 03-02｜顏色控制音樂</h1>
+      <p class="mb-2 text-sm text-slate-400">
+        偵測紅色可切換播放/暫停，偵測黃色可控制音量。可用按鈕進行兩種顏色取樣設定。
+      </p>
+      <div class="mb-4 flex flex-wrap gap-2">
+        <button id="start" class="rounded-xl border border-cyan-400/50 bg-cyan-500/10 px-4 py-2 text-sm text-cyan-200">
+          開啟攝影機
+        </button>
+        <button id="pick-play-color" class="rounded-xl border border-rose-400/50 bg-rose-500/10 px-4 py-2 text-sm text-rose-200">
+          播放鍵顏色設定鈕
+        </button>
+        <button id="pick-volume-color" class="rounded-xl border border-yellow-300/50 bg-yellow-400/10 px-4 py-2 text-sm text-yellow-200">
+          音量顏色設定鈕
+        </button>
+        <button id="settings-complete" class="rounded-xl border border-emerald-400/50 bg-emerald-500/10 px-4 py-2 text-sm text-emerald-200" disabled>
+          設定完成
+        </button>
+      </div>
+      <div class="relative inline-block">
+        <video id="video" class="hidden" playsinline muted></video>
+        <canvas id="canvas" class="max-h-[70vh] rounded-lg border border-cyan-500/30 bg-black"></canvas>
+      </div>
+      <p id="status" class="mt-4 rounded-lg border border-slate-700 bg-slate-900/80 p-3 text-sm text-slate-300">
+        【音樂暫停中】紅色RGB：—　黃色RGB：—　音量：—
+      </p>
+    </div>
+    <script>
+      const DEFAULT_PLAY_KEY = { r: 243, g: 80, b: 74 };
+      const DEFAULT_VOLUME_KEY = { r: 255, g: 242, b: 138 };
+      const PLAY_DIST_MAX_DEFAULT = 62;
+      const VOLUME_DIST_MAX_DEFAULT = 70;
+      const PLAY_MIN_PIXELS = 70;
+      const VOLUME_MIN_PIXELS = 70;
+      const VOLUME_SMOOTHING_ALPHA = 0.35;
+      const KEY_SAMPLE_RADIUS = 3;
+      const KEY_DIST_MIN = 25;
+      const KEY_DIST_MAX_CAP = 170;
+      const KEY_DIST_STD_MULT = 2.2;
+
+      const video = document.getElementById("video");
+      const canvas = document.getElementById("canvas");
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const statusEl = document.getElementById("status");
+      const pickPlayColorBtn = document.getElementById("pick-play-color");
+      const pickVolumeColorBtn = document.getElementById("pick-volume-color");
+      const settingsCompleteBtn = document.getElementById("settings-complete");
+
+      let playKey = { ...DEFAULT_PLAY_KEY };
+      let volumeKey = { ...DEFAULT_VOLUME_KEY };
+      let playMaxDist = PLAY_DIST_MAX_DEFAULT;
+      let volumeMaxDist = VOLUME_DIST_MAX_DEFAULT;
+      let isSettingsMode = false;
+      let pickTarget = "play";
+      let redPresentLastFrame = false;
+      let volumeSmooth = 0.5;
+      let settingsMessage = "";
+      let isPlayKeySet = true;  // 播放鍵預設已設置
+      let isVolumeKeySet = true;  // 音量鍵預設已設置（黃色）
+
+      const music = new Audio("music.mp3");
+      music.loop = true;
+      music.volume = 0.5;
+
+      function euclidean(a, b) {
+        return Math.sqrt(
+          (a.r - b.r) ** 2 + (a.g - b.g) ** 2 + (a.b - b.b) ** 2
+        );
+      }
+
+      function isNear(pixel, target, maxDist) {
+        return euclidean(pixel, target) < maxDist;
+      }
+
+      function detectColor(data, width, height, target, maxDist) {
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        let sumX = 0;
+        let sumY = 0;
+        let count = 0;
+        for (let py = 0; py < height; py++) {
+          for (let px = 0; px < width; px++) {
+            const idx = (py * width + px) * 4;
+            const pixel = { r: data[idx], g: data[idx + 1], b: data[idx + 2] };
+            if (isNear(pixel, target, maxDist)) {
+              sumR += pixel.r;
+              sumG += pixel.g;
+              sumB += pixel.b;
+              sumX += px;
+              sumY += py;
+              count++;
+            }
+          }
+        }
+        return {
+          count,
+          avg: count ? { r: sumR / count, g: sumG / count, b: sumB / count } : null,
+          center: count ? { x: sumX / count, y: sumY / count } : null,
+        };
+      }
+
+      function sampleKeyAt(x, y) {
+        const r = KEY_SAMPLE_RADIUS;
+        const winX = Math.max(0, Math.min(canvas.width - 1, x - r));
+        const winY = Math.max(0, Math.min(canvas.height - 1, y - r));
+        const winW = Math.min(canvas.width - winX, r * 2 + 1);
+        const winH = Math.min(canvas.height - winY, r * 2 + 1);
+
+        const win = ctx.getImageData(winX, winY, winW, winH).data;
+
+        const pxCount = winW * winH;
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        for (let i = 0; i < win.length; i += 4) {
+          sumR += win[i];
+          sumG += win[i + 1];
+          sumB += win[i + 2];
+        }
+
+        const avg = { r: sumR / pxCount, g: sumG / pxCount, b: sumB / pxCount };
+
+        let distSum = 0;
+        let distSqSum = 0;
+        for (let i = 0; i < win.length; i += 4) {
+          const pixel = { r: win[i], g: win[i + 1], b: win[i + 2] };
+          const d = euclidean(pixel, avg);
+          distSum += d;
+          distSqSum += d * d;
+        }
+
+        const mean = distSum / pxCount;
+        const variance = distSqSum / pxCount - mean * mean;
+        const std = Math.sqrt(Math.max(0, variance));
+
+        const maxDist = Math.max(
+          KEY_DIST_MIN,
+          Math.min(KEY_DIST_MAX_CAP, mean + KEY_DIST_STD_MULT * std)
+        );
+
+        return { avg, maxDist };
+      }
+
+      function updateStatus(playAvg, volumeAvg) {
+        const playText = music.paused ? "【音樂暫停中】" : "【音檔播放中】";
+        const playRgb = playAvg
+          ? `(${playAvg.r.toFixed(0)}, ${playAvg.g.toFixed(0)}, ${playAvg.b.toFixed(0)})`
+          : "—";
+        const volumeRgb = volumeAvg
+          ? `(${volumeAvg.r.toFixed(0)}, ${volumeAvg.g.toFixed(0)}, ${volumeAvg.b.toFixed(0)})`
+          : "—";
+        statusEl.className =
+          "mt-4 rounded-lg border p-3 text-sm " +
+          (music.paused
+            ? "border-slate-700 bg-slate-900/80 text-slate-300"
+            : "border-lime-400/60 bg-lime-950/50 text-lime-200");
+        statusEl.textContent =
+          `${playText} 紅色RGB：${playRgb}　黃色RGB：${volumeRgb}　音量：${Math.round(
+            music.volume * 100
+          )}%`;
+      }
+
+      function toggleMusic() {
+        if (music.paused) {
+          music.play().catch(() => {});
+        } else {
+          music.pause();
+        }
+      }
+
+      function loop() {
+        if (video.videoWidth) {
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const d = img.data;
+          const playDetect = detectColor(d, canvas.width, canvas.height, playKey, playMaxDist);
+          const volumeDetect = detectColor(
+            d,
+            canvas.width,
+            canvas.height,
+            volumeKey,
+            volumeMaxDist
+          );
+
+          const redDetected = playDetect.count >= PLAY_MIN_PIXELS;
+          const yellowDetected = volumeDetect.count >= VOLUME_MIN_PIXELS;
+
+          if (!isSettingsMode) {
+            if (redDetected && !redPresentLastFrame) {
+              toggleMusic();
+            }
+            redPresentLastFrame = redDetected;
+
+            const denom = Math.max(1, canvas.height - 1);
+            // 只有當音量鍵被設定，且檢測到音量鍵顏色，且不是播放鍵顏色時，才控制音量
+            if (isVolumeKeySet && !redDetected && yellowDetected && volumeDetect.center) {
+              // 音量：最上面 100%，最下面 0%
+              const targetVolume = Math.max(0, Math.min(1, 1 - volumeDetect.center.y / denom));
+              volumeSmooth += (targetVolume - volumeSmooth) * VOLUME_SMOOTHING_ALPHA;
+              music.volume = volumeSmooth;
+            }
+          }
+
+          if (!isSettingsMode) {
+            updateStatus(playDetect.avg, volumeDetect.avg);
+          } else {
+            // 進入/離開設定模式時，避免誤觸發播放切換：同步最後偵測狀態即可
+            redPresentLastFrame = redDetected;
+            statusEl.className =
+              "mt-4 rounded-lg border p-3 text-sm " +
+              "border-amber-400/60 bg-amber-500/10 text-amber-200";
+            statusEl.textContent = settingsMessage
+              ? settingsMessage
+              : `設定模式中：${
+                  pickTarget === "play" ? "播放鍵顏色" : "音量鍵顏色"
+                }。請在畫面點取色，再按「設定完成」。`;
+          }
+        }
+        requestAnimationFrame(loop);
+      }
+
+      function setSettingsMode(nextMode) {
+        isSettingsMode = nextMode;
+        settingsCompleteBtn.disabled = !nextMode;
+        if (!nextMode) settingsMessage = "";
+        canvas.style.cursor = nextMode ? "crosshair" : "default";
+      }
+
+      pickPlayColorBtn.addEventListener("click", () => {
+        pickTarget = "play";
+        setSettingsMode(true);
+      });
+
+      pickVolumeColorBtn.addEventListener("click", () => {
+        pickTarget = "volume";
+        setSettingsMode(true);
+      });
+
+      settingsCompleteBtn.addEventListener("click", () => {
+        setSettingsMode(false);
+      });
+
+      canvas.addEventListener("click", (ev) => {
+        if (!isSettingsMode || !canvas.width || !canvas.height) return;
+        const rect = canvas.getBoundingClientRect();
+        const sx = canvas.width / rect.width;
+        const sy = canvas.height / rect.height;
+        const x = Math.max(0, Math.min(canvas.width - 1, Math.floor((ev.clientX - rect.left) * sx)));
+        const y = Math.max(0, Math.min(canvas.height - 1, Math.floor((ev.clientY - rect.top) * sy)));
+        const sample = sampleKeyAt(x, y);
+        const picked = sample.avg;
+        if (pickTarget === "play") {
+          playKey = { r: picked.r, g: picked.g, b: picked.b };
+          playMaxDist = sample.maxDist;
+          isPlayKeySet = true;
+          settingsMessage = `已設定播放鍵：RGB(${playKey.r.toFixed(0)}, ${playKey.g.toFixed(0)}, ${playKey.b.toFixed(0)})　容差：${playMaxDist.toFixed(1)}`;
+        } else {
+          volumeKey = { r: picked.r, g: picked.g, b: picked.b };
+          volumeMaxDist = sample.maxDist;
+          isVolumeKeySet = true;
+          settingsMessage = `已設定音量鍵：RGB(${volumeKey.r.toFixed(0)}, ${volumeKey.g.toFixed(0)}, ${volumeKey.b.toFixed(0)})　容差：${volumeMaxDist.toFixed(1)}`;
+        }
+      });
+
+      document.getElementById("start").addEventListener("click", async () => {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } });
+        video.srcObject = stream;
+        await video.play();
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        // 一開始就先以 50% 音量播放，直到偵測到音量鍵物體才開始調整
+        volumeSmooth = 0.5;
+        music.volume = 0.5;
+        // 嘗試解除音檔播放限制：讓後續紅色觸發播放更穩定
+        try {
+          music.currentTime = 0;
+          await music.play();
+          music.pause();
+          music.currentTime = 0;
+        } catch (e) {
+          // 若瀏覽器仍拒絕自動播放，後續仍會等紅色出現時再觸發
+        }
+        loop();
+      });
+    </script>
+  </body>
+</html>
